@@ -1,82 +1,64 @@
 @echo off
-title Онко-чат ИИ - Система запуска
-color 0F
+setlocal
 
-cls
-echo ================================
-echo    СИСТЕМА ПОДДЕРЖКИ ОНКОПАЦИЕНТОВ
-echo         ЗАПУСК ВСЕХ КОМПОНЕНТОВ
-echo ================================
+cd /d "%~dp0"
+
+echo ========================================
+echo Umitai demo server
+echo ========================================
 echo.
 
-:: Проверяем Python
-echo [1/4] Проверка Python...
+echo [1/3] Checking Python...
 python --version >nul 2>&1
-if %errorlevel% equ 0 (
-    echo ✓ Python найден
-) else (
-    echo × Python не найден!
-    echo Установите Python с python.org
+if errorlevel 1 (
+    echo Python was not found. Install Python and try again.
     pause
-    exit /b
+    exit /b 1
 )
 
-:: Проверяем Ollama
-echo [2/4] Проверка Ollama...
-curl -s http://localhost:11434/api/tags >nul 2>&1
-if %errorlevel% equ 0 (
-    echo ✓ Ollama запущен
-) else (
-    echo × Ollama не запущен!
-    echo Запустите Ollama вручную и повторите попытку
+if not exist ".env" (
+    echo .env was not found.
+    echo Copy .env.example to .env and set SECRET_KEY.
     pause
-    exit /b
+    exit /b 1
 )
 
-:: Проверяем зависимости
-echo [3/4] Проверка зависимостей...
-if exist "requirements.txt" (
-    pip show flask >nul 2>&1
-    if %errorlevel% equ 0 (
-        echo ✓ Зависимости установлены
-    ) else (
-        echo × Зависимости не установлены!
-        echo Устанавливаем зависимости...
-        pip install -r requirements.txt
-        if %errorlevel% equ 0 (
-            echo ✓ Зависимости установлены успешно
-        ) else (
-            echo × Ошибка установки зависимостей!
-            pause
-            exit /b
-        )
+set "PYTHON_USER_SITE=%APPDATA%\Python\Python314\site-packages"
+for /f "delims=" %%a in ('python -m site --user-site 2^>nul') do set "PYTHON_USER_SITE=%%a"
+if exist "%PYTHON_USER_SITE%" (
+    set "PYTHONPATH=%PYTHON_USER_SITE%;%PYTHONPATH%"
+)
+
+echo [2/3] Checking dependencies...
+python -c "import flask, flask_cors, requests, dotenv, waitress" >nul 2>&1
+if errorlevel 1 (
+    echo Installing local dependencies...
+    python -m pip install -r requirements.txt
+    if errorlevel 1 (
+        echo Dependency installation failed.
+        pause
+        exit /b 1
     )
 )
 
-:: Получаем локальный IP
-echo [4/4] Получение сетевого адреса...
-for /f "tokens=2 delims=[]" %%a in ('ping -4 -n 1 %ComputerName% ^| findstr "["') do set NetworkIP=%%a
-if defined NetworkIP (
-    echo ✓ Ваш IP адрес: %NetworkIP%
-    echo Доступ с других устройств: http://%NetworkIP%:5000
-) else (
-    echo Локальный адрес: 127.0.0.1
+echo [3/3] Network addresses...
+echo Local:   http://127.0.0.1:5000
+
+for /f "tokens=2 delims=:" %%a in ('ipconfig ^| findstr /c:"IPv4 Address" /c:"IPv4-?????" /c:"IPv4"') do (
+    set "LOCAL_IP=%%a"
+)
+
+if defined LOCAL_IP (
+    set "LOCAL_IP=%LOCAL_IP: =%"
+    echo Network: http://%LOCAL_IP%:5000
 )
 
 echo.
-echo ================================
-echo ГОТОВО! Запускаем сервер...
-echo ================================
-echo.
-echo Открываем браузер...
-start http://localhost:5000
-
-echo.
-echo Сервер запущен на http://localhost:5000
-echo Нажмите Ctrl+C для остановки
+echo Scenario check: check_scenarios.bat
+echo Ollama is optional for demo; knowledge-base scenarios work without it.
+echo Press Ctrl+C to stop the server.
 echo.
 
-:: Запускаем Flask с правильными настройками
-python -c "import app; app.app.run(debug=True, host='0.0.0.0', port=5000)"
+python run_server.py
 
 pause

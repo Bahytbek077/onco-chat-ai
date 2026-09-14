@@ -1,112 +1,41 @@
 @echo off
-title Онко-Чат ИИ - Полный запуск
-color 0A
+setlocal
+cd /d "%~dp0"
+title Umitai optional tunnel mode
 
 echo ================================
-echo ЗАПУСК ОНКО-ЧАТА С ИИ
+echo UMITAI OPTIONAL TUNNEL MODE
 echo ================================
 echo.
+echo Recommended demo launch: start.bat
+echo This script is only for an optional ngrok tunnel.
+echo Ollama is optional; database scenarios work without it.
+echo.
 
-:: Проверяем Python
-echo [1/5] Проверка Python...
-python --version >nul 2>&1
-if %errorlevel% equ 0 (
-    echo ✓ Python найден
-) else (
-    echo × Python не найден!
-    echo Установите Python с python.org
+set "NGROK_PATH="
+if exist "tools\ngrok\ngrok.exe" set "NGROK_PATH=tools\ngrok\ngrok.exe"
+if not defined NGROK_PATH if exist "ngrok.exe" set "NGROK_PATH=ngrok.exe"
+if not defined NGROK_PATH if exist "%USERPROFILE%\Downloads\ngrok-v3-stable-windows-amd64\ngrok.exe" set "NGROK_PATH=%USERPROFILE%\Downloads\ngrok-v3-stable-windows-amd64\ngrok.exe"
+
+if not defined NGROK_PATH (
+    echo ngrok.exe was not found.
+    echo Start the local demo with start.bat, or install/unblock ngrok first.
+    echo Local network access still works from the address printed by start.bat.
     pause
-    exit /b
+    exit /b 1
 )
 
-:: Проверяем Ollama
-echo [2/5] Проверка Ollama...
-curl -s http://localhost:11434/api/tags >nul 2>&1
-if %errorlevel% equ 0 (
-    echo ✓ Ollama запущен
-) else (
-    echo × Ollama не запущен!
-    echo Запустите Ollama вручную
-    pause
-    exit /b
-)
+echo Starting Umitai server in a separate window...
+start "Umitai server" cmd /k start.bat
 
-:: Проверяем зависимости
-echo [3/5] Проверка зависимостей...
-if exist "requirements.txt" (
-    pip show flask >nul 2>&1
-    if %errorlevel% equ 0 (
-        echo ✓ Зависимости установлены
-    ) else (
-        echo × Установка зависимостей...
-        pip install -r requirements.txt
-        if %errorlevel% equ 0 (
-            echo ✓ Зависимости установлены
-        ) else (
-            echo × Ошибка установки зависимостей!
-            pause
-            exit /b
-        )
-    )
-)
-
-:: Проверяем ngrok
-echo [4/5] Проверка ngrok...
-if exist "C:\Users\Admin\Downloads\ngrok-v3-stable-windows-amd64\ngrok.exe" (
-    echo ✓ ngrok найден
-    set NGROK_PATH="C:\Users\Admin\Downloads\ngrok-v3-stable-windows-amd64\ngrok.exe"
-) else if exist "ngrok.exe" (
-    echo ✓ ngrok найден в текущей папке
-    set NGROK_PATH="ngrok.exe"
-) else (
-    echo × ngrok не найден!
-    echo Скачайте ngrok с https://ngrok.com/download
-    pause
-    exit /b
-)
-
-:: Получаем IP
-echo [5/5] Получение IP адреса...
-for /f "tokens=2 delims=[]" %%a in ('ping -4 -n 1 %ComputerName% ^| findstr "["') do set NetworkIP=%%a
-
-echo.
-echo ================================
-echo ЗАПУСК СЕРВЕРА И NGROK
-echo ================================
-echo.
-
-if defined NetworkIP (
-    echo Локальный адрес: http://%NetworkIP%:5000
-) else (
-    echo Локальный адрес: http://localhost:5000
-)
-
-echo.
-echo Запуск сервера в фоне...
-start "Сервер" /min cmd /c "python run_server.py ^> server.log 2^>^&1"
-
-echo Ожидание запуска сервера...
+echo Waiting for the local server...
 timeout /t 5 /nobreak >nul
 
-echo.
-echo Запуск ngrok...
-start "ngrok" cmd /c %NGROK_PATH% http 127.0.0.1:5000
+echo Starting ngrok tunnel...
+start "ngrok tunnel" cmd /k "%NGROK_PATH%" http 127.0.0.1:5000
 
 echo.
-echo Открываем локальный адрес...
-timeout /t 3 /nobreak >nul
-start http://localhost:5000
-
+echo Local:  http://127.0.0.1:5000
+echo Public: see the ngrok window
 echo.
-echo ================================
-echo ГОТОВО! Сервер запущен!
-echo ================================
-echo.
-echo Локально: http://localhost:5000
-if defined NetworkIP echo В сети: http://%NetworkIP%:5000
-echo Через интернет: см. окно ngrok
-echo.
-echo Для остановки закройте все окна команд
-echo.
-
 pause

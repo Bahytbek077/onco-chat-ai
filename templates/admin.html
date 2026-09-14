@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Umitai | База знаний</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: #f3f1f8; height: 100vh; color: #221b2f; }
+        button, input, textarea, select { font: inherit; }
+        .login { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }
+        .login-panel { width: min(420px, 100%); background: white; border: 1px solid #ded7ec; border-radius: 8px; padding: 28px; box-shadow: 0 18px 42px rgba(61, 39, 105, 0.15); }
+        .login-panel h1 { font-size: 24px; color: #4b2c83; margin-bottom: 10px; }
+        .login-panel p { color: #665d73; line-height: 1.45; margin-bottom: 18px; }
+        .field { display: flex; flex-direction: column; gap: 7px; margin-bottom: 14px; }
+        .field label { font-weight: 800; font-size: 13px; color: #4b405f; }
+        .field input, .field textarea, .field select { width: 100%; border: 1px solid #cfc6df; border-radius: 8px; padding: 11px 12px; background: white; color: #221b2f; }
+        .field textarea { min-height: 170px; resize: vertical; line-height: 1.45; }
+        .field input:focus, .field textarea:focus, .field select:focus { outline: none; border-color: #6d3fc1; box-shadow: 0 0 0 3px rgba(109, 63, 193, 0.12); }
+        .btn { border: 1px solid #cbbce8; border-radius: 8px; padding: 10px 13px; background: white; color: #6d3fc1; cursor: pointer; font-weight: 800; }
+        .btn:hover { background: #f4effc; }
+        .btn.primary { background: #6d3fc1; border-color: #6d3fc1; color: white; }
+        .btn.primary:hover { background: #5b32a3; }
+        .btn.danger { color: #b42318; border-color: #f0b8b2; }
+        .btn.danger:hover { background: #fff0ee; }
+        .app { height: 100vh; display: none; grid-template-rows: 64px minmax(0, 1fr); }
+        .topbar { background: white; border-bottom: 1px solid #ded7ec; display: flex; align-items: center; justify-content: space-between; padding: 0 20px; }
+        .brand h1 { font-size: 20px; color: #4b2c83; }
+        .brand span { font-size: 13px; color: #71677e; }
+        .top-actions { display: flex; gap: 10px; align-items: center; }
+        .layout { min-height: 0; display: grid; grid-template-columns: 280px 360px minmax(0, 1fr); }
+        .column { min-height: 0; border-right: 1px solid #ded7ec; background: #fbfafd; display: flex; flex-direction: column; }
+        .column:last-child { border-right: 0; background: white; }
+        .column-head { padding: 14px; border-bottom: 1px solid #ded7ec; display: flex; gap: 10px; align-items: center; justify-content: space-between; }
+        .column-head h2 { font-size: 16px; color: #40324e; }
+        .search { margin: 12px 14px; border: 1px solid #cfc6df; border-radius: 8px; padding: 10px 11px; }
+        .list { overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 7px; }
+        .item { text-align: left; border: 1px solid transparent; border-radius: 8px; background: transparent; padding: 10px; cursor: pointer; color: #31283f; }
+        .item:hover { background: #f3effb; }
+        .item.active { background: #ede6fa; border-color: #cbbce8; }
+        .item-title { font-weight: 800; line-height: 1.25; }
+        .item-meta { margin-top: 5px; font-size: 12px; color: #746a80; }
+        .editor { min-height: 0; overflow-y: auto; padding: 18px; }
+        .editor-grid { display: grid; grid-template-columns: 1fr 120px; gap: 14px; }
+        .message { margin-top: 10px; padding: 10px; border-radius: 8px; display: none; line-height: 1.35; }
+        .message.ok { display: block; color: #16703b; background: #eefbf3; }
+        .message.error { display: block; color: #b42318; background: #fff0ee; }
+        .empty { padding: 20px; color: #71677e; line-height: 1.45; }
+        @media (max-width: 980px) {
+            body { height: auto; min-height: 100vh; }
+            .app { height: auto; min-height: 100vh; }
+            .layout { grid-template-columns: 1fr; }
+            .column { min-height: 280px; border-right: 0; border-bottom: 1px solid #ded7ec; }
+        }
+    </style>
+</head>
+<body>
+    <section class="login" id="loginScreen">
+        <div class="login-panel">
+            <h1>База знаний Umitai</h1>
+            <p>Войдите, чтобы редактировать вопросы, варианты формулировок и ответы помощника.</p>
+            <div class="field">
+                <label for="adminUsername">Логин администратора</label>
+                <input type="text" id="adminUsername" autocomplete="username" value="admin">
+            </div>
+            <div class="field">
+                <label for="adminPassword">Пароль администратора</label>
+                <input type="password" id="adminPassword" autocomplete="current-password">
+            </div>
+            <button class="btn primary" id="loginBtn" style="width: 100%;">Войти</button>
+            <div class="message" id="loginMessage"></div>
+        </div>
+    </section>
+
+    <section class="app" id="appScreen">
+        <header class="topbar">
+            <div class="brand">
+                <h1>Воронка базы знаний</h1>
+                <span>Этап → вопрос → ответ</span>
+            </div>
+            <div class="top-actions">
+                <a class="btn" href="/">Открыть чат</a>
+                <button class="btn" id="reloadBtn">Обновить</button>
+                <button class="btn" id="logoutBtn">Выйти</button>
+            </div>
+        </header>
+
+        <main class="layout">
+            <section class="column">
+                <div class="column-head">
+                    <h2>Этапы</h2>
+                    <button class="btn" id="addEntryBtn">Добавить</button>
+                </div>
+                <input class="search" id="groupSearch" placeholder="Поиск этапа">
+                <div class="list" id="groupsList"></div>
+            </section>
+
+            <section class="column">
+                <div class="column-head">
+                    <h2>Вопросы</h2>
+                    <span class="item-meta" id="entryCount"></span>
+                </div>
+                <input class="search" id="entrySearch" placeholder="Поиск вопроса">
+                <div class="list" id="entriesList"></div>
+            </section>
+
+            <section class="column">
+                <div class="column-head">
+                    <h2>Редактор</h2>
+                    <div class="top-actions">
+                        <button class="btn danger" id="deleteBtn">Удалить</button>
+                        <button class="btn primary" id="saveBtn">Сохранить</button>
+                    </div>
+                </div>
+                <div class="editor" id="editor">
+                    <div class="empty">Выберите вопрос или добавьте новую запись.</div>
+                </div>
+            </section>
+        </main>
+    </section>
+
+    <script>
+        class AdminApp {
+            constructor() {
+                this.groups = [];
+                this.entries = [];
+                this.selectedGroupId = null;
+                this.selectedEntry = null;
+                this.bindEvents();
+                this.init();
+            }
+
+            bindEvents() {
+                document.getElementById('loginBtn').addEventListener('click', () => this.login());
+                document.getElementById('adminPassword').addEventListener('keypress', (event) => {
+                    if (event.key === 'Enter') this.login();
+                });
+                document.getElementById('adminUsername').addEventListener('keypress', (event) => {
+                    if (event.key === 'Enter') this.login();
+                });
+                document.getElementById('reloadBtn').addEventListener('click', () => this.loadKnowledge());
+                document.getElementById('logoutBtn').addEventListener('click', () => this.logout());
+                document.getElementById('addEntryBtn').addEventListener('click', () => this.createEntry());
+                document.getElementById('saveBtn').addEventListener('click', () => this.saveEntry());
+                document.getElementById('deleteBtn').addEventListener('click', () => this.deleteEntry());
+                document.getElementById('groupSearch').addEventListener('input', () => this.renderGroups());
+                document.getElementById('entrySearch').addEventListener('input', () => this.renderEntries());
+            }
+
+            async init() {
+                const response = await fetch('/api/admin/status');
+                const data = await response.json();
+                if (!data.configured) {
+                    this.showLoginMessage('ADMIN_USERNAME или ADMIN_PASSWORD не настроены в .env', 'error');
+                    return;
+                }
+                if (data.authenticated) {
+                    this.showApp();
+                    await this.loadKnowledge();
+                }
+            }
+
+            async login() {
+                const username = document.getElementById('adminUsername').value.trim();
+                const password = document.getElementById('adminPassword').value;
+                const response = await fetch('/api/admin/login', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({username, password})
+                });
+                const data = await response.json();
+                if (!data.success) {
+                    this.showLoginMessage(data.error || 'Не удалось войти', 'error');
+                    return;
+                }
+                this.showApp();
+                await this.loadKnowledge();
+            }
+
+            async logout() {
+                await fetch('/api/admin/logout', {method: 'POST'});
+                location.reload();
+            }
+
+            showApp() {
+                document.getElementById('loginScreen').style.display = 'none';
+                document.getElementById('appScreen').style.display = 'grid';
+            }
+
+            showLoginMessage(text, kind) {
+                const message = document.getElementById('loginMessage');
+                message.textContent = text;
+                message.className = `message ${kind}`;
+            }
+
+            async loadKnowledge() {
+                const response = await fetch('/api/admin/knowledge');
+                const data = await response.json();
+                if (!data.success) {
+                    this.showLoginMessage(data.error || 'Ошибка загрузки базы', 'error');
+                    return;
+                }
+                this.groups = data.groups;
+                this.entries = data.entries;
+                this.selectedGroupId = this.selectedGroupId || this.groups[0]?.id || null;
+                this.renderGroups();
+                this.renderEntries();
+            }
+
+            renderGroups() {
+                const query = document.getElementById('groupSearch').value.toLowerCase();
+                const list = document.getElementById('groupsList');
+                list.innerHTML = '';
+                this.groups
+                    .filter((group) => `${group.source_label} ${group.block}`.toLowerCase().includes(query))
+                    .forEach((group) => {
+                        const count = this.entries.filter((entry) => entry.group_id === group.id).length;
+                        const button = document.createElement('button');
+                        button.className = `item ${group.id === this.selectedGroupId ? 'active' : ''}`;
+                        button.innerHTML = `<div class="item-title">${this.escape(group.block)}</div><div class="item-meta">${this.escape(group.source_label)} · ${count} вопросов</div>`;
+                        button.addEventListener('click', () => {
+                            this.selectedGroupId = group.id;
+                            this.selectedEntry = null;
+                            this.renderGroups();
+                            this.renderEntries();
+                            this.renderEditor();
+                        });
+                        list.appendChild(button);
+                    });
+            }
+
+            renderEntries() {
+                const query = document.getElementById('entrySearch').value.toLowerCase();
+                const entries = this.entries
+                    .filter((entry) => !this.selectedGroupId || entry.group_id === this.selectedGroupId)
+                    .filter((entry) => `${entry.question} ${entry.answer}`.toLowerCase().includes(query));
+                document.getElementById('entryCount').textContent = `${entries.length} записей`;
+                const list = document.getElementById('entriesList');
+                list.innerHTML = '';
+                entries.forEach((entry) => {
+                    const button = document.createElement('button');
+                    const isActive = this.selectedEntry && this.selectedEntry.id === entry.id && this.selectedEntry.source_key === entry.source_key;
+                    button.className = `item ${isActive ? 'active' : ''}`;
+                    button.innerHTML = `<div class="item-title">${this.escape(entry.question || 'Без вопроса')}</div><div class="item-meta">${this.escape(entry.source_label)} · priority ${entry.priority}</div>`;
+                    button.addEventListener('click', () => {
+                        this.selectedEntry = {...entry};
+                        this.renderEntries();
+                        this.renderEditor();
+                    });
+                    list.appendChild(button);
+                });
+                if (!this.selectedEntry) this.renderEditor();
+            }
+
+            renderEditor() {
+                const editor = document.getElementById('editor');
+                if (!this.selectedEntry) {
+                    editor.innerHTML = '<div class="empty">Выберите вопрос или добавьте новую запись.</div>';
+                    return;
+                }
+                const entry = this.selectedEntry;
+                editor.innerHTML = `
+                    <div class="editor-grid">
+                        <div class="field">
+                            <label>База</label>
+                            <select id="sourceKey" disabled>
+                                <option>${this.escape(entry.source_label)}</option>
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label>Приоритет</label>
+                            <input id="priority" type="number" value="${this.escape(String(entry.priority || 0))}">
+                        </div>
+                    </div>
+                    <div class="field">
+                        <label>Этап / блок</label>
+                        <input id="block" value="${this.escape(entry.block || '')}">
+                    </div>
+                    <div class="field">
+                        <label>Вопрос</label>
+                        <input id="question" value="${this.escape(entry.question || '')}">
+                    </div>
+                    <div class="field">
+                        <label>Варианты формулировок, по одному в строке</label>
+                        <textarea id="variations">${this.escape((entry.variations || []).join('\n'))}</textarea>
+                    </div>
+                    <div class="field">
+                        <label>Ключевые тезисы, по одному в строке</label>
+                        <textarea id="keyPoints">${this.escape((entry.key_points || []).join('\n'))}</textarea>
+                    </div>
+                    <div class="field">
+                        <label>Ответ</label>
+                        <textarea id="answer">${this.escape(entry.answer || '')}</textarea>
+                    </div>
+                    <div class="message" id="editorMessage"></div>
+                `;
+            }
+
+            async createEntry() {
+                const group = this.groups.find((item) => item.id === this.selectedGroupId);
+                const payload = {
+                    source_key: group?.source_key || 'clinic',
+                    block: group?.block || 'Новый этап',
+                    question: 'Новый вопрос',
+                    answer: '',
+                    variations: [],
+                    key_points: [],
+                    priority: 30
+                };
+                const response = await fetch('/api/admin/knowledge', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify(payload)
+                });
+                const data = await response.json();
+                if (!data.success) {
+                    alert(data.error || 'Не удалось добавить запись');
+                    return;
+                }
+                await this.loadKnowledge();
+                this.selectedEntry = this.entries.find((entry) => entry.id === data.entry_id && entry.source_key === payload.source_key);
+                this.renderEntries();
+                this.renderEditor();
+            }
+
+            async saveEntry() {
+                if (!this.selectedEntry) return;
+                const payload = {
+                    question: document.getElementById('question').value.trim(),
+                    answer: document.getElementById('answer').value.trim(),
+                    block: document.getElementById('block').value.trim() || 'Без этапа',
+                    priority: Number(document.getElementById('priority').value || 0),
+                    variations: this.lines('variations'),
+                    key_points: this.lines('keyPoints'),
+                    source: this.selectedEntry.source || 'admin'
+                };
+                const response = await fetch(`/api/admin/knowledge/${this.selectedEntry.source_key}/${this.selectedEntry.id}`, {
+                    method: 'PUT',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify(payload)
+                });
+                const data = await response.json();
+                this.showEditorMessage(data.success ? 'Сохранено' : (data.error || 'Ошибка сохранения'), data.success ? 'ok' : 'error');
+                if (data.success) {
+                    await this.loadKnowledge();
+                }
+            }
+
+            async deleteEntry() {
+                if (!this.selectedEntry) return;
+                if (!confirm('Удалить выбранную запись из базы знаний?')) return;
+                const response = await fetch(`/api/admin/knowledge/${this.selectedEntry.source_key}/${this.selectedEntry.id}`, {method: 'DELETE'});
+                const data = await response.json();
+                if (!data.success) {
+                    this.showEditorMessage(data.error || 'Ошибка удаления', 'error');
+                    return;
+                }
+                this.selectedEntry = null;
+                await this.loadKnowledge();
+            }
+
+            lines(id) {
+                return document.getElementById(id).value.split('\n').map((line) => line.trim()).filter(Boolean);
+            }
+
+            showEditorMessage(text, kind) {
+                const message = document.getElementById('editorMessage');
+                if (!message) return;
+                message.textContent = text;
+                message.className = `message ${kind}`;
+            }
+
+            escape(value) {
+                return String(value)
+                    .replaceAll('&', '&amp;')
+                    .replaceAll('<', '&lt;')
+                    .replaceAll('>', '&gt;')
+                    .replaceAll('"', '&quot;')
+                    .replaceAll("'", '&#039;');
+            }
+        }
+
+        document.addEventListener('DOMContentLoaded', () => {
+            window.adminApp = new AdminApp();
+        });
+    </script>
+</body>
+</html>

@@ -1,40 +1,36 @@
 @echo off
-title Установка онко-чата как службы
-color 0A
+setlocal
+cd /d "%~dp0"
+title Umitai startup installer
 
 echo ================================
-echo УСТАНОВКА СИСТЕМЫ ОНКО-ЧАТА
+echo UMITAI STARTUP INSTALLER
 echo ================================
 echo.
+echo This is optional. It adds Umitai to Windows startup and creates a desktop shortcut.
+echo For a normal demo use start.bat.
+echo.
 
-echo [1/3] Установка дополнительных зависимостей...
-pip install psutil pywin32 winshell
-if %errorlevel% equ 0 (
-    echo ✓ Дополнительные зависимости установлены
-) else (
-    echo × Ошибка установки дополнительных зависимостей
+echo [1/3] Installing shortcut dependencies...
+python -m pip install pywin32 winshell
+if errorlevel 1 (
+    echo Failed to install optional shortcut dependencies.
+    echo Startup script can still be created, but the desktop shortcut may fail.
 )
 
 echo.
-echo [2/3] Создание служебных файлов...
+echo [2/3] Creating startup files...
 python service_installer.py
+if errorlevel 1 (
+    echo Failed to create startup files.
+    pause
+    exit /b 1
+)
 
 echo.
-echo [3/3] Создание ярлыков...
-echo Создано!
-
+echo [3/3] Done.
 echo.
-echo ================================
-echo УСТАНОВКА ЗАВЕРШЕНА!
-echo ================================
-echo.
-echo Теперь приложение:
-echo • Запускается автоматически при старте Windows
-echo • Доступно по локальной сети
-echo • Работает в фоновом режиме
-echo.
-echo Для ручного запуска используйте:
-echo start_service.bat
+echo Umitai can now start with Windows and is available on the local network.
+echo Manual launch: start_service.bat
 echo.
 pause
-

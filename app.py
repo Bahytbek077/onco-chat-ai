@@ -2,6 +2,9 @@
 import os
 import json
 import re
+import shutil
+import hmac
+import time
 from flask import Flask, request, jsonify, render_template, session, redirect, url_for
 from flask_cors import CORS
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -10,6 +13,8 @@ from datetime import datetime
 import sqlite3
 import uuid
 
+from dotenv import load_dotenv
+
 try:
     import psycopg2
     from psycopg2.extras import RealDictCursor
@@ -17,21 +22,36 @@ except ImportError:
     psycopg2 = None
     RealDictCursor = None
 
+load_dotenv()
+
 # Используем DATABASE_URL из Heroku или локальную базу
 DATABASE_URL = os.environ.get('DATABASE_URL', 'sqlite:///database.db')
 
-app = Flask(__name__, template_folder=os.path.join(os.getcwd(), 'templates'))
-app.secret_key = os.environ.get('SECRET_KEY', 'your-secret-key-for-development')
+app = Flask(__name__, template_folder=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'templates'))
+app.secret_key = os.environ.get('SECRET_KEY')
+if not app.secret_key:
+    raise RuntimeError('SECRET_KEY is not configured. Create .env from .env.example.')
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE='Lax',
+    PERMANENT_SESSION_LIFETIME=60 * 60 * 8,
+)
 CORS(app, resources={r"/api/*": {"origins": "*"}})
 
 # Для Heroku нужно правильно парсить DATABASE_URL
 if DATABASE_URL and DATABASE_URL.startswith('postgres://'):
     DATABASE_URL = DATABASE_URL.replace('postgres://', 'postgresql://', 1)
 
-OLLAMA_URL = "http://localhost:11434/api/generate"
+OLLAMA_URL = os.environ.get('OLLAMA_URL', 'http://localhost:11434/api/generate')
 OLLAMA_MODEL = os.environ.get('OLLAMA_MODEL', 'qwen2.5:7b')
 KNOWLEDGE_BASE_PATH = os.environ.get('KNOWLEDGE_BASE_PATH', 'knowledge_base.json')
-CLINIC_KNOWLEDGE_BASE_PATH = os.environ.get('CLINIC_KNOWLEDGE_BASE_PATH', 'clinic_knowledge_base.json')
+CLINIC_KNOWLEDGE_BASE_PATH = os.environ.get('CLINIC_KNOWLEDGE_BASE_PATH', 'clinic_knowledge_base_v2.json')
+ADMIN_PASSWORD = os.environ.get('ADMIN_PASSWORD')
+ADMIN_USERNAME = os.environ.get('ADMIN_USERNAME', 'admin')
+ADMIN_LOGIN_ATTEMPTS = {}
+ADMIN_LOGIN_MAX_ATTEMPTS = 5
+ADMIN_LOGIN_WINDOW_SECONDS = 10 * 60
+ADMIN_LOGIN_LOCK_SECONDS = 5 * 60
 
 # Триггеры для онкопациентов
 ONCOLOGY_TRIGGERS = {
@@ -93,6 +113,20 @@ SERVICE_QUESTION_KEYWORDS = {
     'психолог', 'иногородним', 'жалоба', 'обращение'
 }
 
+SERVICE_QUESTION_KEYWORDS.update({
+    'контакты', 'контакт', 'телефон', 'номер', 'регистратура', 'регистратуру', 'call',
+    'call-центр', 'колл', 'колл-центр', 'запись', 'записаться', 'прием', 'приём',
+    'документы', 'кабинет', 'поддержка', 'координатор', 'психолог', 'жалоба',
+    'обращение', 'иногородним', 'поликлиника'
+})
+KNOWLEDGE_KEYWORD_PREFIXES = (
+    'контакт', 'телефон', 'номер', 'регистратур', 'поликлиник', 'запис',
+    'документ', 'кабинет', 'поддерж', 'координатор', 'психолог', 'социаль',
+    'жалоб', 'обращен', 'иногород', 'результат', 'анализ', 'биопс',
+    'гистолог', 'лекар', 'препарат', 'бад', 'витамин', 'хими', 'лучев',
+    'мрт', 'кт', 'пэт', 'узи'
+)
+
 INTENT_ALIASES = {
     'fks': ['фкс', 'колоноскопия', 'фиброколоноскопия', 'фиброколоноския', 'колонаскопия', 'колоно', 'кишку смотреть', 'обследование кишечника', 'проверка кишечника', 'смотреть толстую кишку'],
     'fgds': ['фгдс', 'фгс', 'эгдс', 'фиброгастродуоденоскопия', 'фиброгастроскопия', 'гастроскопия', 'желудок смотреть', 'обследование желудка', 'глотать трубку', 'зонд'],
@@ -110,7 +144,11 @@ INTENT_ALIASES = {
     'spect': ['офэкт-кт', 'офэкт', 'сцинтиграфия', 'сканирование костей', 'радионуклидная диагностика', 'изотопное исследование']
 }
 
-NEXT_STEP_WORDS = ['что делать', 'дальше', 'теперь', 'куда обращаться', 'к кому обращаться', 'только узнал', 'узнал о диагнозе', 'поставили диагноз']
+NEXT_STEP_WORDS = [
+    'что делать', 'дальше', 'теперь', 'куда обращаться', 'к кому обращаться',
+    'куда идти', 'куда идти после', 'после приема', 'после приёма',
+    'после врача', 'только узнал', 'узнал о диагнозе', 'поставили диагноз'
+]
 UNCERTAINTY_WORDS = ['неизвестность', 'не знаю', 'непонятно', 'что теперь', 'куда обращаться', 'к кому обращаться']
 PAIN_WORDS = ['боль', 'боли', 'болью', 'больно', 'болит', 'болят', 'болезнен', 'ноет', 'колет', 'жжет', 'давит']
 CHEST_WORDS = ['грудь', 'груди', 'грудной', 'сердце', 'сердца']
@@ -153,7 +191,8 @@ UROLOGY_ROUTES = {
 # Подключение к базе данных
 def get_db_connection():
     if not DATABASE_URL or 'sqlite' in DATABASE_URL:
-        conn = sqlite3.connect('database.db')
+        database_path = DATABASE_URL[len('sqlite:///'):] if DATABASE_URL.startswith('sqlite:///') else 'database.db'
+        conn = sqlite3.connect(database_path)
         conn.row_factory = sqlite3.Row
         return conn
     else:
@@ -291,6 +330,103 @@ def all_knowledge_entries():
     legacy_entries = KNOWLEDGE_BASE.get('entries', [])
     return clinic_entries + legacy_entries
 
+def knowledge_sources():
+    return {
+        'clinic': {
+            'label': 'Клиника',
+            'path': CLINIC_KNOWLEDGE_BASE_PATH,
+            'data': CLINIC_KNOWLEDGE_BASE,
+        },
+        'base': {
+            'label': 'Общая база',
+            'path': KNOWLEDGE_BASE_PATH,
+            'data': KNOWLEDGE_BASE,
+        },
+    }
+
+def get_knowledge_source(source_key):
+    source = knowledge_sources().get(source_key)
+    if not source:
+        raise KeyError('Неизвестная база знаний')
+    return source
+
+def backup_knowledge_file(path):
+    if not os.path.exists(path):
+        return None
+    stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    backup_dir = os.path.join('backups', f'admin_{stamp}')
+    os.makedirs(backup_dir, exist_ok=True)
+    backup_path = os.path.join(backup_dir, os.path.basename(path))
+    shutil.copy2(path, backup_path)
+    return backup_path
+
+def save_knowledge_source(source_key):
+    source = get_knowledge_source(source_key)
+    path = source['path']
+    backup_path = backup_knowledge_file(path)
+    temp_path = f'{path}.tmp'
+    with open(temp_path, 'w', encoding='utf-8') as file:
+        json.dump(source['data'], file, ensure_ascii=False, indent=2)
+        file.write('\n')
+    os.replace(temp_path, path)
+    return backup_path
+
+def find_admin_entry(source_key, entry_id):
+    source = get_knowledge_source(source_key)
+    for entry in source['data'].get('entries', []):
+        if str(entry.get('id')) == str(entry_id):
+            return entry
+    return None
+
+def next_entry_id(source_key):
+    entries = get_knowledge_source(source_key)['data'].setdefault('entries', [])
+    if source_key == 'clinic':
+        numbers = []
+        for entry in entries:
+            match = re.match(r'^clinic_(\d+)$', str(entry.get('id', '')))
+            if match:
+                numbers.append(int(match.group(1)))
+        return f'clinic_{max(numbers or [0]) + 1}'
+    numeric_ids = [int(entry.get('id')) for entry in entries if str(entry.get('id')).isdigit()]
+    return max(numeric_ids or [0]) + 1
+
+def require_admin():
+    if not ADMIN_PASSWORD:
+        return jsonify({'success': False, 'error': 'ADMIN_PASSWORD не настроен в .env'}), 503
+    if not session.get('admin_authenticated'):
+        return jsonify({'success': False, 'error': 'Требуется вход администратора'}), 401
+    return None
+
+def admin_client_key():
+    forwarded_for = request.headers.get('X-Forwarded-For', '')
+    if forwarded_for:
+        return forwarded_for.split(',')[0].strip()
+    return request.remote_addr or 'unknown'
+
+def admin_login_state(client_key):
+    now = time.time()
+    state = ADMIN_LOGIN_ATTEMPTS.get(client_key)
+    if not state or now - state.get('first_attempt', 0) > ADMIN_LOGIN_WINDOW_SECONDS:
+        state = {'count': 0, 'first_attempt': now, 'locked_until': 0}
+        ADMIN_LOGIN_ATTEMPTS[client_key] = state
+    return state
+
+def admin_login_locked(client_key):
+    state = admin_login_state(client_key)
+    locked_until = state.get('locked_until', 0)
+    remaining = int(max(0, locked_until - time.time()))
+    return remaining if remaining > 0 else 0
+
+def record_failed_admin_login(client_key):
+    state = admin_login_state(client_key)
+    state['count'] = state.get('count', 0) + 1
+    if state['count'] >= ADMIN_LOGIN_MAX_ATTEMPTS:
+        state['locked_until'] = time.time() + ADMIN_LOGIN_LOCK_SECONDS
+    ADMIN_LOGIN_ATTEMPTS[client_key] = state
+
+def clear_failed_admin_logins(client_key):
+    ADMIN_LOGIN_ATTEMPTS.pop(client_key, None)
+
 def canonicalize_text(text):
     normalized = text.lower()
     replacements = {
@@ -307,7 +443,27 @@ def canonicalize_text(text):
         'биапсия': 'биопсия',
         'петкт': 'пэт-кт',
         'обследованией': 'обследований',
-        'резултаты': 'результаты'
+        'резултаты': 'результаты',
+        'тіркеу бөлімі': 'регистратура',
+        'тіркеу': 'регистратура',
+        'регистратура нөмірі': 'регистратура номер',
+        'нөмірі': 'номер',
+        'нөмір': 'номер',
+        'байланыс': 'контакт',
+        'телефоны': 'телефон',
+        'дәрі-дәрмек': 'лекарство',
+        'дәрілер': 'лекарства',
+        'дәрі': 'лекарство',
+        'ұсына аласыз ба': 'посоветуйте',
+        'ұсыныңыз': 'посоветуйте',
+        'ішуге болады': 'можно пить',
+        'қорқынышты': 'страшно',
+        'қорқамын': 'боюсь',
+        'уайымдаймын': 'переживаю',
+        'нәтижелері': 'результаты',
+        'нәтиже': 'результаты',
+        'анализ нәтижелері': 'результаты анализов',
+        'қайдан аламын': 'где получить'
     }
     for typo, replacement in replacements.items():
         normalized = normalized.replace(typo, replacement)
@@ -316,7 +472,7 @@ def canonicalize_text(text):
 def tokenize_ru(text):
     return {
         token
-        for token in re.findall(r'[a-zа-яё0-9]+', canonicalize_text(text))
+        for token in re.findall(r'[\w]+', canonicalize_text(text), flags=re.UNICODE)
         if len(token) >= 3 and token not in STOP_WORDS
     }
 
@@ -328,10 +484,83 @@ def entry_search_text(entry):
         entry.get('answer', '')[:800]
     ])
 
+def direct_entry_texts(entry):
+    return [
+        text.strip()
+        for text in [entry.get('question', '')] + entry.get('variations', [])
+        if text and text.strip()
+    ]
+
+def is_kazakh_text(text):
+    return bool(re.search(r'[әғқңөұүһіӘҒҚҢӨҰҮҺІ]', text or ''))
+
+def find_exact_knowledge_entry(question):
+    normalized_question = canonicalize_text(question).strip()
+    if not normalized_question:
+        return None
+    matches = []
+    for entry in all_knowledge_entries():
+        for candidate in direct_entry_texts(entry):
+            if canonicalize_text(candidate).strip() == normalized_question:
+                matches.append(entry)
+                break
+    if matches:
+        best_entry = max(matches, key=lambda entry: int(entry.get('priority', 0)))
+        return {'entry': best_entry, 'score': 1000}
+    return None
+
+def is_contact_query(text):
+    normalized = canonicalize_text(text)
+    return (
+        any(word in normalized for word in ['номер', 'телефон', 'контакт', 'контакты', 'позвонить'])
+        and any(word in normalized for word in ['регистратур', 'call', 'колл', 'поликлиник', 'запис'])
+    )
+
+def is_medication_advice_query(text):
+    normalized = canonicalize_text(text)
+    medication_phrases = [
+        'какие лекарства', 'какое лекарство', 'лекарства посовету',
+        'препараты посовету', 'что принимать', 'что попить',
+        'какие препараты', 'какой препарат', 'какую дозировку',
+        'сколько пить', 'чем обезболить', 'обезболивающее посовету',
+        'какое обезболивающее', 'можно пить обезболивающее',
+        'можно принять обезболивающее', 'можно обезболивающее',
+        'дәрі', 'дәрілер', 'дәрі-дәрмек', 'лекарство посоветуйте'
+    ]
+    if any(phrase in normalized for phrase in medication_phrases):
+        return True
+    if 'обезбол' in normalized and any(word in normalized for word in ['можно', 'пить', 'принять', 'принимать', 'какое', 'какие', 'чем']):
+        return True
+    if any(word in normalized for word in ['дозировка', 'дозу', 'назначить']) and any(word in normalized for word in ['лекар', 'препарат', 'таблет', 'обезбол']):
+        return True
+    return False
+
+def find_contact_knowledge_entry(question=''):
+    preferred_ids = {'clinic_46', 'clinic_37'}
+    if is_kazakh_text(question):
+        preferred_ids = {'clinic_192'}
+    for entry in all_knowledge_entries():
+        if str(entry.get('id')) in preferred_ids:
+            return entry
+    for entry in all_knowledge_entries():
+        text = canonicalize_text(entry_search_text(entry))
+        if '7222' in text and ('контакт' in text or 'call' in text or 'поликлиник' in text):
+            return entry
+    return None
+
 def find_knowledge_entry(question):
+    exact_entry = find_exact_knowledge_entry(question)
+    if exact_entry:
+        return exact_entry
+
     query_tokens = tokenize_ru(question)
     if not query_tokens:
         return None
+
+    if is_contact_query(question):
+        contact_entry = find_contact_knowledge_entry(question)
+        if contact_entry:
+            return {'entry': contact_entry, 'score': 100}
 
     normalized_question = canonicalize_text(question)
     best_entry = None
@@ -352,6 +581,8 @@ def find_knowledge_entry(question):
         body_overlap = len(query_tokens & entry_tokens)
         priority_bonus = min(int(entry.get('priority', 0)) / 10, 6)
         score = (title_overlap * 3) + (body_overlap * 0.5) + phrase_bonus + priority_bonus
+        if is_kazakh_text(question) and entry.get('lang') == 'kk':
+            score += 8
         if score > best_score:
             best_score = score
             best_entry = entry
@@ -374,7 +605,11 @@ def clean_knowledge_answer(answer):
         if any(marker in normalized for marker in internal_markers):
             continue
         cleaned_lines.append(line.strip())
-    return '\n'.join(cleaned_lines).strip()
+    cleaned = '\n'.join(cleaned_lines).strip()
+    cleaned = re.sub(r'(?<=[0-9])(?=\+7)', ', ', cleaned)
+    cleaned = re.sub(r'(?<=:)(?=\+7)', ' ', cleaned)
+    cleaned = re.sub(r'(?<=[а-яё])(?=\+7)', ': ', cleaned, flags=re.IGNORECASE)
+    return cleaned
 
 def knowledge_response(entry):
     answer = clean_knowledge_answer(entry.get('answer', ''))
@@ -390,14 +625,18 @@ def looks_like_knowledge_question(text):
         return True
     question_starts = (
         'что ', 'как ', 'где ', 'когда ', 'зачем ', 'почему ',
-        'сколько ', 'нужно ли ', 'можно ли '
+        'сколько ', 'какие ', 'какой ', 'какую ', 'нужно ли ', 'можно ли '
     )
+    tokens = tokenize_ru(normalized)
+    if (tokens & MEDICAL_QUESTION_KEYWORDS) or (tokens & SERVICE_QUESTION_KEYWORDS):
+        return True
+    if any(token.startswith(prefix) for token in tokens for prefix in KNOWLEDGE_KEYWORD_PREFIXES):
+        return True
     if normalized.startswith(question_starts):
         return True
     if is_short_topic_fragment(normalized):
         return False
-    tokens = tokenize_ru(normalized)
-    return bool((tokens & MEDICAL_QUESTION_KEYWORDS) or (tokens & SERVICE_QUESTION_KEYWORDS))
+    return False
 
 def contains_any(text, phrases):
     normalized = canonicalize_text(text)
@@ -405,7 +644,7 @@ def contains_any(text, phrases):
 
 def detect_pain_context(text):
     normalized = canonicalize_text(text)
-    tokens = set(re.findall(r'[a-zа-яё0-9]+', normalized))
+    tokens = set(re.findall(r'[\w]+', normalized, flags=re.UNICODE))
     has_pain = bool(tokens & set(PAIN_WORDS))
     if not has_pain:
         return None
@@ -474,6 +713,27 @@ def question_kind(text):
 def structured_intent_response(text):
     normalized = canonicalize_text(text)
     kind = question_kind(text)
+    kazakh = is_kazakh_text(text)
+
+    if is_medication_advice_query(text):
+        if kazakh:
+            return (
+                'Мен нақты дәрі, доза немесе препаратты ауыстыру туралы кеңес бере алмаймын. '
+                'Кез келген дәріні, витаминді немесе БАД-ты емдеуші дәрігермен келісу керек, себебі олар еммен өзара әсерлесуі мүмкін. '
+                'Егер дәрі бұрын тағайындалған болса, үзінді көшірмедегі нұсқаулықты ұстаныңыз; жанама әсер болса немесе дәрі табылмаса, дәрігерге, тіркеу бөліміне немесе үйлестірушіге хабарласыңыз.'
+            )
+        return 'Я не могу советовать конкретные лекарства, дозировки или замену препаратов. Любые лекарства, витамины и БАДы нужно согласовать с лечащим врачом, потому что они могут взаимодействовать с лечением. Если препарат уже назначен, следуйте выписке; если есть побочные эффекты или лекарства нет в аптеке, свяжитесь с врачом, который его назначил, или с регистратурой/координатором.'
+
+    if (
+        any(word in normalized for word in ['номер', 'телефон', 'контакт', 'контакты'])
+        and any(word in normalized for word in ['регистратур', 'call-центр', 'колл центр', 'поликлиник', 'запис'])
+    ):
+        if kazakh:
+            return 'Жазылу және тіркеу бөлімі: +7 (7222) 69-42-16, +7 (702) 075-07-80. Радионуклидтік диагностика: +7 (708) 467-27-69, +7 (702) 075-15-00. Радионуклидтік терапия: +7 (708) 467-27-64, +7 (7222) 42-41-77. Пациенттерді қолдау қызметі: +7 (708) 538-41-60.'
+        return 'Регистратура / Call-центр поликлиники ЦЯМиО УЗ ОА: +7 (7222) 69-42-16, +7 (702) 075-07-80. Радионуклидная диагностика: +7 (708) 467-27-69, +7 (702) 075-15-00. Радионуклидная терапия: +7 (708) 467-27-64, +7 (7222) 42-41-77. Служба поддержки пациентов: +7 (708) 538-41-60.'
+
+    if kazakh and any(word in normalized for word in ['результат', 'анализ']):
+        return 'Тексеру және анализ нәтижелері Дамумед жеке кабинетінде қолжетімді. Нәтижені өз бетіңізше түсіндіруге тырыспаңыз: келесі қадамдарды емдеуші онкологпен нақтылаған дұрыс.'
 
     if has_alias(text, 'fks'):
         if kind == 'preparation':
@@ -718,6 +978,9 @@ def deterministic_support_response(text, emotion, triggers, recent_messages):
             '4) узнать дату следующего приема или консилиума. Если хотите, напишите, какие документы или назначения у вас уже есть.'
         )
 
+    if emotion in ('scared', 'anxious', 'sad', 'hopeless') and not looks_like_knowledge_question(text):
+        return fallback_ai_response(text, emotion, triggers)
+
     if is_short_topic_fragment(normalized):
         if 'лечение' in normalized:
             return (
@@ -856,6 +1119,22 @@ def build_ai_prompt(user_text, emotion, triggers, recent_messages):
 Ответ:"""
 
 def fallback_ai_response(user_text, emotion, triggers):
+    if is_kazakh_text(user_text):
+        if emotion in ('scared', 'anxious'):
+            base = 'Қазір уайым мен қорқыныш көп сияқты. Мұндай жағдайда бұлай сезіну түсінікті.'
+        elif emotion == 'hopeless':
+            base = 'Сізге қазір өте ауыр екенін түсінемін. Мұндай сәтте жалғыз қалмау маңызды.'
+        elif emotion == 'sad':
+            base = 'Сізге қазір мұңды әрі ауыр екенін естіп тұрмын. Жазғаныңыз дұрыс болды.'
+        else:
+            base = 'Мен сізді тыңдауға дайынмын.'
+
+        if 'pain_concern' in triggers:
+            return f'{base} Егер ауырсыну күшейсе немесе басылмаса, емдеуші дәрігерге хабарласыңыз немесе шұғыл көмекке жүгініңіз.'
+        if 'death_anxiety' in triggers or 'hope_loss' in triggers:
+            return f'{base} Егер өзіңізге зиян келтіру туралы ойлар болса немесе шыдай алмайтындай сезілсе, бірден жақын адамыңызға, дәрігерге немесе жедел қызметке хабарласыңыз.'
+        return f'{base} Нені көбірек уайымдап тұрғанын жазыңыз: ем, тексеру нәтижелері, ауырсыну, отбасы немесе клиникадағы бағыт па?'
+
     if emotion in ('scared', 'anxious'):
         base = 'Похоже, сейчас много тревоги и страха. Это понятная реакция в такой ситуации.'
     elif emotion == 'hopeless':
@@ -903,16 +1182,24 @@ def generate_ai_response(user_text, emotion, triggers, session_id):
 
 @app.route('/')
 def index():
-    """Главная страница с авторизацией"""
-    if 'user_id' in session:
-        return redirect(url_for('chat'))
+    """Demo-first chat screen."""
+    ensure_demo_session()
+    return render_template('chat.html')
+
+@app.route('/auth')
+def auth_page():
+    """Login and registration screen."""
     return render_template('index.html')
+
+@app.route('/admin')
+def admin_page():
+    """Knowledge base editor."""
+    return render_template('admin.html')
 
 @app.route('/chat')
 def chat():
-    """Основной чат с тремя панелями"""
-    if 'user_id' not in session:
-        return redirect(url_for('index'))
+    """Основной чат"""
+    ensure_demo_session()
     return render_template('chat.html')
 
 @app.route('/api/auth/status', methods=['GET'])
@@ -967,9 +1254,8 @@ def login():
                 conn.close()
                 return jsonify({'success': False, 'error': 'Неверный пароль'}), 401
         else:
-            conn.execute('UPDATE users SET username = ?, password_hash = ? WHERE user_id = ?',
-                         (username, generate_password_hash(password), user_data['user_id']))
-            conn.commit()
+            conn.close()
+            return jsonify({'success': False, 'error': 'У этой записи нет пароля. Зарегистрируйте новый аккаунт.'}), 401
     else:
         cursor = conn.cursor()
         cursor.execute('SELECT * FROM users WHERE username = %s OR user_id = %s', (username, username))
@@ -984,9 +1270,8 @@ def login():
                 conn.close()
                 return jsonify({'success': False, 'error': 'Неверный пароль'}), 401
         else:
-            cursor.execute('UPDATE users SET username = %s, password_hash = %s WHERE user_id = %s',
-                           (username, generate_password_hash(password), user_data['user_id']))
-            conn.commit()
+            conn.close()
+            return jsonify({'success': False, 'error': 'У этой записи нет пароля. Зарегистрируйте новый аккаунт.'}), 401
 
     conn.close()
 
@@ -1033,28 +1318,34 @@ def register():
     session['session_id'] = session_id
     return jsonify({'success': True, 'subscription_status': 'free', 'redirect_url': '/chat'})
 
+def create_demo_session():
+    demo_id = 'DEMO_' + str(uuid.uuid4())[:8]
+    session_id = str(uuid.uuid4())
+
+    conn = get_db_connection()
+    if not DATABASE_URL or 'sqlite' in DATABASE_URL:
+        conn.execute('''INSERT INTO users (user_id, session_id, subscription_status)
+                       VALUES (?, ?, ?)''', (demo_id, session_id, 'demo'))
+    else:
+        conn.execute('''INSERT INTO users (user_id, session_id, subscription_status)
+                       VALUES (%s, %s, %s)''', (demo_id, session_id, 'demo'))
+    conn.commit()
+    conn.close()
+
+    session['user_id'] = demo_id
+    session['session_id'] = session_id
+    return demo_id
+
+
+def ensure_demo_session():
+    if 'user_id' not in session or 'session_id' not in session:
+        create_demo_session()
+
+
 @app.route('/api/auth/register-demo', methods=['POST'])
 def register_demo():
     """Регистрация демо-пользователя"""
-    demo_id = 'DEMO_' + str(uuid.uuid4())[:8]
-    
-    conn = get_db_connection()
-    session_id = str(uuid.uuid4())
-    
-    if not DATABASE_URL or 'sqlite' in DATABASE_URL:
-        conn.execute('''INSERT INTO users (user_id, session_id, subscription_status) 
-                       VALUES (?, ?, ?)''', (demo_id, session_id, 'demo'))
-    else:
-        conn.execute('''INSERT INTO users (user_id, session_id, subscription_status) 
-                       VALUES (%s, %s, %s)''', (demo_id, session_id, 'demo'))
-    
-    conn.commit()
-    conn.close()
-    
-    # Устанавливаем сессию
-    session['user_id'] = demo_id
-    session['session_id'] = session_id
-    
+    demo_id = create_demo_session()
     return jsonify({
         'success': True,
         'user_id': demo_id,
@@ -1067,6 +1358,146 @@ def logout():
     session.pop('user_id', None)
     session.pop('session_id', None)
     return jsonify({'success': True, 'redirect_url': '/'})
+
+@app.route('/api/admin/login', methods=['POST'])
+def admin_login():
+    data = request.json or {}
+    username = (data.get('username') or '').strip()
+    password = data.get('password') or ''
+    if not ADMIN_PASSWORD:
+        return jsonify({'success': False, 'error': 'ADMIN_PASSWORD не настроен в .env'}), 503
+
+    client_key = admin_client_key()
+    locked_seconds = admin_login_locked(client_key)
+    if locked_seconds:
+        return jsonify({
+            'success': False,
+            'error': f'Слишком много попыток входа. Повторите через {locked_seconds} сек.'
+        }), 429
+
+    username_ok = hmac.compare_digest(username, ADMIN_USERNAME)
+    password_ok = hmac.compare_digest(password, ADMIN_PASSWORD)
+    if not username_ok or not password_ok:
+        record_failed_admin_login(client_key)
+        return jsonify({'success': False, 'error': 'Неверный логин или пароль'}), 401
+
+    clear_failed_admin_logins(client_key)
+    session.permanent = True
+    session['admin_authenticated'] = True
+    session['admin_username'] = ADMIN_USERNAME
+    return jsonify({'success': True})
+
+@app.route('/api/admin/logout', methods=['POST'])
+def admin_logout():
+    session.pop('admin_authenticated', None)
+    session.pop('admin_username', None)
+    return jsonify({'success': True})
+
+@app.route('/api/admin/status', methods=['GET'])
+def admin_status():
+    return jsonify({
+        'success': True,
+        'configured': bool(ADMIN_PASSWORD),
+        'authenticated': bool(session.get('admin_authenticated')),
+        'username': session.get('admin_username')
+    })
+
+@app.route('/api/admin/knowledge', methods=['GET'])
+def admin_knowledge():
+    auth_error = require_admin()
+    if auth_error:
+        return auth_error
+
+    groups = []
+    entries = []
+    for source_key, source in knowledge_sources().items():
+        for entry in source['data'].get('entries', []):
+            block = entry.get('block') or 'Без этапа'
+            group_id = f'{source_key}:{block}'
+            groups.append({
+                'id': group_id,
+                'source_key': source_key,
+                'source_label': source['label'],
+                'block': block,
+            })
+            entries.append({
+                'id': str(entry.get('id')),
+                'source_key': source_key,
+                'source_label': source['label'],
+                'group_id': group_id,
+                'block': block,
+                'question': entry.get('question', ''),
+                'answer': entry.get('answer', ''),
+                'variations': entry.get('variations', []),
+                'key_points': entry.get('key_points', []),
+                'priority': entry.get('priority', 0),
+                'source': entry.get('source', ''),
+            })
+
+    unique_groups = list({group['id']: group for group in groups}.values())
+    return jsonify({'success': True, 'groups': unique_groups, 'entries': entries})
+
+@app.route('/api/admin/knowledge/<source_key>/<entry_id>', methods=['PUT'])
+def admin_update_entry(source_key, entry_id):
+    auth_error = require_admin()
+    if auth_error:
+        return auth_error
+
+    entry = find_admin_entry(source_key, entry_id)
+    if not entry:
+        return jsonify({'success': False, 'error': 'Запись не найдена'}), 404
+
+    data = request.json or {}
+    for field in ('question', 'answer', 'block', 'source'):
+        if field in data:
+            entry[field] = data[field]
+    if 'priority' in data:
+        entry['priority'] = int(data.get('priority') or 0)
+    if 'variations' in data:
+        entry['variations'] = [item.strip() for item in data.get('variations', []) if item.strip()]
+    if 'key_points' in data:
+        entry['key_points'] = [item.strip() for item in data.get('key_points', []) if item.strip()]
+
+    backup_path = save_knowledge_source(source_key)
+    return jsonify({'success': True, 'backup_path': backup_path})
+
+@app.route('/api/admin/knowledge', methods=['POST'])
+def admin_create_entry():
+    auth_error = require_admin()
+    if auth_error:
+        return auth_error
+
+    data = request.json or {}
+    source_key = data.get('source_key') or 'clinic'
+    source = get_knowledge_source(source_key)
+    entry = {
+        'id': next_entry_id(source_key),
+        'question': data.get('question') or 'Новый вопрос',
+        'answer': data.get('answer') or '',
+        'key_points': [item.strip() for item in data.get('key_points', []) if item.strip()],
+        'variations': [item.strip() for item in data.get('variations', []) if item.strip()],
+        'block': data.get('block') or 'Новый этап',
+        'source': data.get('source') or 'admin',
+        'priority': int(data.get('priority') or 30),
+    }
+    source['data'].setdefault('entries', []).append(entry)
+    backup_path = save_knowledge_source(source_key)
+    return jsonify({'success': True, 'entry_id': str(entry['id']), 'backup_path': backup_path})
+
+@app.route('/api/admin/knowledge/<source_key>/<entry_id>', methods=['DELETE'])
+def admin_delete_entry(source_key, entry_id):
+    auth_error = require_admin()
+    if auth_error:
+        return auth_error
+
+    source = get_knowledge_source(source_key)
+    entries = source['data'].get('entries', [])
+    next_entries = [entry for entry in entries if str(entry.get('id')) != str(entry_id)]
+    if len(next_entries) == len(entries):
+        return jsonify({'success': False, 'error': 'Запись не найдена'}), 404
+    source['data']['entries'] = next_entries
+    backup_path = save_knowledge_source(source_key)
+    return jsonify({'success': True, 'backup_path': backup_path})
 
 # ========== МАРШРУТНЫЙ ФУНКЦИОНАЛ ========== #
 
@@ -1223,18 +1654,29 @@ def send_message():
     session_id = session['session_id']
     recent_messages = get_recent_messages(session_id, user_id=session.get('user_id'))
     deterministic_response = deterministic_support_response(text, emotion, triggers, recent_messages)
-    knowledge_match = find_knowledge_entry(text) if should_use_knowledge_base(text, emotion) else None
+    exact_knowledge_match = find_exact_knowledge_entry(text)
+    knowledge_match = exact_knowledge_match or (find_knowledge_entry(text) if should_use_knowledge_base(text, emotion) else None)
 
     save_conversation_message(session_id, 'user', text, emotion, triggers, user_id=session.get('user_id'))
     if admin_alerts:
         response_text = crisis_response(admin_alerts)
         source = 'crisis_rules'
-    elif deterministic_response:
+    elif deterministic_response and is_medication_advice_query(text):
+        response_text = deterministic_response
+        source = 'support_rules'
+    elif (
+        deterministic_response
+        and is_kazakh_text(text)
+        and any(word in canonicalize_text(text) for word in ['результат', 'анализ'])
+    ):
         response_text = deterministic_response
         source = 'support_rules'
     elif knowledge_match:
         response_text = knowledge_response(knowledge_match['entry'])
         source = 'knowledge_base'
+    elif deterministic_response:
+        response_text = deterministic_response
+        source = 'support_rules'
     else:
         response_text, source = generate_ai_response(text, emotion, triggers, session_id)
     save_conversation_message(session_id, 'ai', response_text, emotion, triggers, user_id=session.get('user_id'))
@@ -1250,6 +1692,38 @@ def send_message():
         'knowledge_id': knowledge_match['entry']['id'] if knowledge_match and source == 'knowledge_base' else None,
         'source': source
     })
+
+@app.route('/api/health', methods=['GET'])
+def health_check():
+    database_status = 'ok'
+    database_error = None
+
+    try:
+        conn = get_db_connection()
+        if not DATABASE_URL or 'sqlite' in DATABASE_URL:
+            conn.execute('SELECT 1').fetchone()
+        else:
+            cursor = conn.cursor()
+            cursor.execute('SELECT 1')
+            cursor.fetchone()
+        conn.close()
+    except Exception as exc:
+        database_status = 'error'
+        database_error = str(exc)
+
+    payload = {
+        'success': database_status == 'ok',
+        'service': 'umitai',
+        'database': database_status,
+        'secret_key_configured': bool(app.secret_key),
+        'knowledge_base_entries': len(KNOWLEDGE_BASE.get('entries', [])),
+        'clinic_knowledge_base_entries': len(CLINIC_KNOWLEDGE_BASE.get('entries', [])),
+        'timestamp': datetime.utcnow().isoformat(timespec='seconds') + 'Z'
+    }
+    if database_error:
+        payload['database_error'] = database_error
+
+    return jsonify(payload), 200 if payload['success'] else 500
 
 @app.route('/api/status', methods=['GET'])
 def get_status():

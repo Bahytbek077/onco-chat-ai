@@ -1,84 +1,96 @@
-# service_installer.py
 import os
-import sys
-import winreg
+
+
+def write_batch(path, content):
+    normalized = content.strip().replace("\r\n", "\n").replace("\n", "\r\n") + "\r\n"
+    with open(path, "w", encoding="ascii", newline="") as file:
+        file.write(normalized)
+
+
+def service_batch_content(project_dir=None, detached=False):
+    cd_target = project_dir if project_dir else "%~dp0"
+    if detached:
+        return f"""
+@echo off
+setlocal
+cd /d "{cd_target}"
+start "" cmd /c start_service.bat
+"""
+
+    return f"""
+@echo off
+setlocal
+cd /d "{cd_target}"
+
+for /f "delims=" %%a in ('python -m site --user-site 2^>nul') do set "PYTHON_USER_SITE=%%a"
+if defined PYTHON_USER_SITE if exist "%PYTHON_USER_SITE%" set "PYTHONPATH=%PYTHON_USER_SITE%;%PYTHONPATH%"
+
+if not exist "logs" mkdir "logs"
+if exist "logs\\umitai_service.log" move /y "logs\\umitai_service.log" "logs\\umitai_service.previous.log" >nul
+
+echo [%date% %time%] Starting Umitai service > "logs\\umitai_service.log"
+python run_server.py >> "logs\\umitai_service.log" 2>&1
+echo [%date% %time%] Umitai service stopped with code %errorlevel% >> "logs\\umitai_service.log"
+"""
+
 
 def create_batch_script():
-    """Создание batch скрипта для службы"""
-    batch_content = '''@echo off
-cd /d "%~dp0"
-python run_server.py
-'''
-    
-    with open('start_service.bat', 'w', encoding='utf-8') as f:
-        f.write(batch_content)
-    print("✓ Создан служебный batch скрипт")
+    write_batch("start_service.bat", service_batch_content())
+    print("Created start_service.bat")
+
 
 def install_as_startup():
-    """Добавление в автозагрузку"""
     try:
-        # Получаем путь к текущей папке
         current_dir = os.path.dirname(os.path.abspath(__file__))
-        batch_path = os.path.join(current_dir, 'start_service.bat')
-        
-        # Создаем bat файл для автозагрузки
-        startup_bat = f'''@echo off
-cd /d "{current_dir}"
-start "" python run_server.py
-'''
-        
-        # Путь к папке автозагрузки
-        startup_folder = os.path.join(os.environ['APPDATA'], 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup')
-        startup_script = os.path.join(startup_folder, 'onco_chat_startup.bat')
-        
-        with open(startup_script, 'w') as f:
-            f.write(startup_bat)
-        
-        print("✓ Добавлено в автозагрузку")
+        startup_folder = os.path.join(
+            os.environ["APPDATA"],
+            "Microsoft",
+            "Windows",
+            "Start Menu",
+            "Programs",
+            "Startup",
+        )
+        startup_script = os.path.join(startup_folder, "umitai_startup.bat")
+
+        write_batch(startup_script, service_batch_content(current_dir, detached=True))
+        print("Added Umitai to Windows startup")
         return True
-    except Exception as e:
-        print(f"× Ошибка добавления в автозагрузку: {e}")
+    except Exception as exc:
+        print(f"Failed to add startup script: {exc}")
         return False
 
+
 def create_desktop_shortcut():
-    """Создание ярлыка на рабочем столе"""
     try:
         import winshell
         from win32com.client import Dispatch
-        
+
+        current_dir = os.path.dirname(os.path.abspath(__file__))
         desktop = winshell.desktop()
-        path = os.path.join(desktop, "Онко-чат.lnk")
-        
-        target = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'start_service.bat')
-        wDir = os.path.dirname(os.path.abspath(__file__))
-        
-        shell = Dispatch('WScript.Shell')
-        shortcut = shell.CreateShortCut(path)
+        shortcut_path = os.path.join(desktop, "Umitai.lnk")
+        target = os.path.join(current_dir, "open_umitai.bat")
+
+        shell = Dispatch("WScript.Shell")
+        shortcut = shell.CreateShortCut(shortcut_path)
         shortcut.Targetpath = target
-        shortcut.WorkingDirectory = wDir
+        shortcut.WorkingDirectory = current_dir
         shortcut.IconLocation = "shell32.dll,140"
         shortcut.save()
-        
-        print("✓ Создан ярлык на рабочем столе")
+
+        print("Created desktop shortcut")
         return True
-    except:
-        print("× Не удалось создать ярлык (установите pywin32)")
+    except Exception as exc:
+        print(f"Failed to create desktop shortcut: {exc}")
         return False
 
+
 def main():
-    print("🔧 Установка системы онко-чата как службы...")
-    
-    # Создаем служебные файлы
+    print("Installing optional Umitai startup helpers...")
     create_batch_script()
-    
-    # Добавляем в автозагрузку
     install_as_startup()
-    
-    # Создаем ярлык
     create_desktop_shortcut()
-    
-    print("\n✅ Установка завершена!")
-    print("Теперь приложение будет запускаться автоматически")
+    print("Startup setup finished")
+
 
 if __name__ == "__main__":
     main()

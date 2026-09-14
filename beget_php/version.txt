@@ -1,0 +1,4 @@
+umitai beget version: 20260909-kz-fix-2
+main clinic base: clinic_knowledge_base_v2.json
+kazakh routing: enabled
+demo history autoload: disabled
